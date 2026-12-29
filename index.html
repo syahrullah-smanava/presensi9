@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><meta name="referrer" content="no-referrer">
+<title>Presensi Wajah</title><link rel="icon" href="data:,"><link rel="stylesheet" href="gaya.css">
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js" integrity="sha384-M5nePoB6/w/a9JhtegEibSLGiJy/+QMZZMfvcxjWVCQW/HPwrQ7i21V/Px/8AyVA" crossorigin="anonymous"></script>
+<script src="config.js"></script><script src="umum.js"></script>
+</head><body>
+<main id="kiosk" class="kiosk"><header><div class="identitas"><img id="logo" alt="" hidden><div><p id="sekolah" hidden></p><h1 id="kelas">Presensi Murid</h1></div></div><div class="kanan-atas"><button id="ganti-kelas" hidden>Ganti kelas</button><span id="jam"></span></div></header>
+<section id="pilih" hidden><p id="pilih-libur" hidden></p><div id="daftar-kelas" class="daftar-kelas"></div></section>
+<div class="bingkai" id="bingkai"><video id="video" playsinline muted></video><button id="suara" hidden>Aktifkan suara</button></div>
+<div id="pesan" role="status" aria-live="polite"><strong id="judul">Menyiapkan kamera…</strong><span id="rinci"></span></div></main>
+<script>
+/* Kode ada setelah tanda # sehingga tidak ikut terkirim ke penyedia hosting. */
+const alamat = new URLSearchParams(location.hash.slice(1));
+const SEKOLAH = alamat.get('s') || '';   // satu tautan: murid memilih kelas
+let KODE = alamat.get('k') || '';        // tautan satu kelas
+const video = $('#video');
+const BATAS_TANTANGAN = 8000;
+const BATAS_DIAM = 60000; // tanpa wajah selama ini, kembali ke pilihan kelas
+const audio = new AudioContext();
+
+/* Browser menahan suara sampai layar disentuh sekali. */
+function cekSuara() { $('#suara').hidden = audio.state === 'running'; }
+audio.onstatechange = cekSuara;
+document.addEventListener('click', () => audio.resume().catch(() => {}));
+
+/* Dua nada naik, tanpa file audio. */
+function bunyiBerhasil() {
+  if (audio.state !== 'running') return;
+  [[660, 0], [990, 0.14]].forEach(([nada, mulai]) => {
+    const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime + mulai;
+    o.frequency.value = nada;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.4, t + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.35);
+    o.connect(g).connect(audio.destination);
+    o.start(t);
+    o.stop(t + 0.36);
+  });
+}
+
+/* Tombol "Ganti kelas" menghentikan jeda yang sedang berjalan, di mana pun alurnya. */
+const KEMBALI = Object.assign(new Error('kembali'), { kembali: true });
+let mintaKembali = false;
+let putusJeda = null;
+let diamSejak = 0;
+const jeda = (ms) => new Promise((r, tolak) => {
+  if (mintaKembali) return tolak(KEMBALI);
+  const t = setTimeout(() => { putusJeda = null; r(); }, ms);
+  putusJeda = () => { clearTimeout(t); putusJeda = null; tolak(KEMBALI); };
+});
+$('#ganti-kelas').onclick = () => { mintaKembali = true; putusJeda?.(); };
+const terlaluLama = () => SEKOLAH && Date.now() - diamSejak > BATAS_DIAM;
+
+function tampil(judul, rinci = '', kelas = '') {
+  if ($('#judul').textContent !== judul) $('#judul').textContent = judul;
+  if ($('#rinci').textContent !== rinci) $('#rinci').textContent = rinci;
+  $('#bingkai').className = `bingkai ${kelas}`;
+}
+
+/* Tunggu wajah lurus, lalu kembalikan sidiknya. Tanpa `batas`, menunggu terus. */
+async function ambilLurus(judul, batas, pantau) {
+  const mulai = Date.now();
+  while (!batas || Date.now() - mulai < batas) {
+    const h = await Wajah.baca(video, true);
+    pantau?.(h);
+    if (h.masalah) tampil(Wajah.pesan[h.masalah]);
+    else if (!Wajah.lurus(h.arah)) tampil(judul);
+    else return h;
+    await jeda(80);
+  }
+  throw new Error('Waktu habis. Coba lagi.');
+}
+
+/* Jadwal dari server, disegarkan tiap 5 menit. Jam memakai waktu server, bukan jam perangkat. */
+let jadwal = null;
+const basi = () => Date.now() - jadwal.diambil > 300000;
+let posisi = null;
+let posisiDiambil = 0;
+async function segarkanPosisi() {
+  try {
+    posisi = await ambilLokasi();
+    posisiDiambil = Date.now();
+  } catch (e) {
+    /* GPS kadang gagal sesaat: posisi terakhir masih dipakai sampai 15 menit. */
+    if (!posisi || e.ditolak || Date.now() - posisiDiambil > 900000) { posisi = null; throw e; }
+  }
+}
+/* Tidak ditunggu: WhatsApp yang lambat atau gagal tidak boleh menahan antrean murid. */
+const kirimNotif = () => { panggil('kirimNotif', KODE || SEKOLAH).catch(() => {}); };
+async function panggilDenganLokasi(fungsi, kode) {
+  if (posisi) await segarkanPosisi();
+  let info = await panggil(fungsi, kode, posisi);
+  if (info.perluLokasi) {
+    tampil('Memeriksa lokasi…', 'Izinkan akses lokasi bila diminta');
+    await segarkanPosisi();
+    info = await panggil(fungsi, kode, posisi);
+  }
+  if (info.lokasiGalat) throw Object.assign(new Error(info.lokasiGalat), { lokasi: true });
+  tampilSekolah(info);
+  return info;
+}
+async function muatJadwal() {
+  const info = await panggilDenganLokasi('infoKelas', KODE);
+  jadwal = { ...info, diambil: Date.now() };
+  kirimNotif();
+}
+function jamServer() {
+  const m = Math.floor(((jadwal.detik + (Date.now() - jadwal.diambil) / 1000) % 86400) / 60);
+  return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+}
+function sesiSekarang() {
+  if (!jadwal.aktif) return '';
+  const j = jamServer();
+  if (j <= jadwal.batasMasuk) return 'masuk';
+  return j >= jadwal.jamPulang && j <= jadwal.batasPulang ? 'pulang' : '';
+}
+
+async function satuPresensi(sesi) {
+  const awal = await ambilLurus('Lihat lurus ke kamera', 0, (h) => {
+    if (h.masalah !== 'kosong') diamSejak = Date.now(); else if (terlaluLama()) throw KEMBALI;
+    if (sesiSekarang() !== sesi || (h.masalah && basi())) throw Object.assign(new Error('ulang'), { ulang: true });
+  });
+
+  /* Tantangan acak agar foto cetak atau foto di layar HP sulit dipakai. */
+  const kiri = Math.random() < 0.5;
+  const perintah = kiri ? '← Menoleh ke kiri' : 'Menoleh ke kanan →';
+  let hilang = 0;
+  const pantau = (h) => {
+    hilang = h.masalah === 'kosong' ? hilang + 1 : 0;
+    if (h.masalah === 'ramai') throw new Error('Satu orang saja di depan kamera.');
+    if (hilang > 4) throw new Error('Wajah tidak terlihat. Coba lagi.');
+  };
+  tampil(perintah, 'Pelan-pelan saja', 'aksi');
+  const mulai = Date.now();
+  for (;;) {
+    if (Date.now() - mulai > BATAS_TANTANGAN) throw new Error('Gerakan belum terbaca. Coba lagi.');
+    const h = await Wajah.baca(video, false);
+    pantau(h);
+    if (!h.masalah && (kiri ? h.arah - awal.arah > 0.15 : awal.arah - h.arah > 0.15)) break;
+    await jeda(60);
+  }
+
+  tampil('Kembali lihat ke depan', '', 'aksi');
+  const akhir = await ambilLurus('Kembali lihat ke depan', BATAS_TANTANGAN, pantau);
+  if (Wajah.jarak(awal.deskriptor, akhir.deskriptor) > 0.5) throw new Error('Wajah berubah. Coba lagi.');
+
+  const deskriptor = awal.deskriptor.map((x, i) => (x + akhir.deskriptor[i]) / 2);
+  tampil('Memeriksa…', '', 'aksi');
+  const r = await panggil('presensi', KODE, deskriptor, posisi);
+  if (r.baru) { bunyiBerhasil(); kirimNotif(); }
+  const ket = r.sesi === 'pulang' ? 'Pulang' : { hadir: 'Hadir', terlambat: r.menit ? `Hadir, terlambat ${r.menit} menit` : 'Hadir, terlambat', izin: 'Izin', sakit: 'Sakit', alpa: 'Alpa' }[r.status];
+  tampil(r.nama, `${r.kelas} · ${r.baru ? '' : 'Sudah tercatat: '}${ket}${r.jam ? `, pukul ${r.jam}` : ''}`, 'sukses');
+}
+
+/* Mengulang sampai perangkat berada di area sekolah; galat lain diteruskan. */
+async function sampaiDiSekolah(fn) {
+  for (;;) {
+    try { return await fn(); } catch (e) {
+      if (!e.lokasi) throw e;
+      layarPilih(false);
+      tampil('Presensi tidak bisa dibuka', e.message, 'gagal');
+      await jeda(10000);
+    }
+  }
+}
+let model = null;
+const muatModel = () => { model ??= Wajah.muat().catch((e) => { model = null; throw e; }); return model; };
+
+function layarPilih(buka) {
+  $('#pilih').hidden = !buka;
+  $('#bingkai').hidden = buka;
+  if (buka) { $('#kelas').textContent = 'Pilih kelasmu'; tampil('Ketuk kelasmu untuk presensi'); }
+}
+/* Selesai setelah murid mengetuk kelasnya. Daftar disegarkan tiap 5 menit. */
+async function pilihKelas() {
+  KODE = '';
+  tampil('Menyiapkan…');
+  for (;;) {
+    const info = await sampaiDiSekolah(() => panggilDenganLokasi('daftarKelas', SEKOLAH));
+    kirimNotif();
+    muatModel().catch(() => {});
+    layarPilih(true);
+    $('#pilih-libur').hidden = !info.libur;
+    $('#pilih-libur').textContent = `Hari ini libur: ${info.libur}`;
+    if (!info.kelas.length) tampil('Belum ada kelas', 'Admin perlu mengisi lembar Murid, lalu Simpan di tab Sekolah');
+    const kelas = await new Promise((r) => {
+      const t = setTimeout(() => r(null), 300000);
+      $('#daftar-kelas').replaceChildren(...info.kelas.sort((a, b) => a.localeCompare(b, 'id', { numeric: true })).map((k) => {
+        const b = Object.assign(document.createElement('button'), { textContent: k });
+        b.onclick = () => { clearTimeout(t); r(k); };
+        return b;
+      }));
+    });
+    if (kelas !== null) { KODE = `${SEKOLAH}:${kelas}`; return kelas; }
+  }
+}
+
+async function jalankanKelas() {
+  /* Kamera baru dibuka setelah perangkat dipastikan berada di area sekolah. */
+  await sampaiDiSekolah(muatJadwal);
+  $('#kelas').textContent = `Presensi Kelas ${jadwal.kelas}`;
+  await Promise.all([muatModel(), Wajah.kamera(video)]);
+  diamSejak = Date.now();
+  for (;;) {
+    try {
+      if (basi()) await muatJadwal();
+      const sesi = sesiSekarang();
+      $('#kelas').textContent = `Presensi ${sesi === 'pulang' ? 'Pulang' : sesi ? 'Masuk' : ''} Kelas ${jadwal.kelas}`.replace('  ', ' ');
+      if (!sesi) {
+        if (!jadwal.aktif) tampil('Hari ini libur', jadwal.libur || 'Sampai jumpa di hari sekolah');
+        else tampil('Presensi sedang ditutup', jamServer() < jadwal.jamPulang ? `Presensi pulang dibuka pukul ${jadwal.jamPulang}` : 'Sampai jumpa');
+        await jeda(10000);
+        if (terlaluLama()) throw KEMBALI;
+        continue;
+      }
+      await satuPresensi(sesi);
+      await jeda(3000);
+    } catch (e) {
+      if (e.ulang) continue;
+      if (e.kembali || e.kunci) throw e;
+      if (e.lokasi) jadwal.diambil = 0;
+      tampil(e.message, SEKOLAH && /tidak dikenali/.test(e.message) ? 'Salah kelas? Ketuk "Ganti kelas"' : '', 'gagal');
+      await jeda(e.lokasi ? 10000 : 2500);
+    }
+  }
+}
+
+async function jalan() {
+  for (;;) {
+    try {
+      mintaKembali = false;
+      if (SEKOLAH) {
+        const kelas = await pilihKelas();
+        layarPilih(false);
+        $('#kelas').textContent = `Presensi Kelas ${kelas}`;
+        $('#ganti-kelas').hidden = false;
+        tampil('Menyiapkan kamera…');
+      }
+      await jalankanKelas();
+    } catch (e) {
+      if (!e.kembali) {
+        layarPilih(false);
+        tampil(e.kunci ? 'Perangkat tidak aktif' : 'Belum siap', e.message, 'gagal');
+        /* Di tautan sekolah, murid masih bisa kembali ke pilihan kelas. */
+        if (!SEKOLAH || e.kunci) return;
+        await jeda(10000).catch(() => {});
+      }
+    } finally {
+      $('#ganti-kelas').hidden = true;
+      Wajah.mati(video);
+    }
+  }
+}
+
+setInterval(() => { $('#jam').textContent = new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }); }, 1000);
+cekSuara();
+jalan();
+</script>
+</body></html>
